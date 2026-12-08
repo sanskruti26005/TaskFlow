@@ -1,10 +1,11 @@
 
 import { useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import api from "../lib/api";
 
 function Login() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -18,7 +19,16 @@ function Login() {
 
     try {
       await api.post("/auth/login", { email, password });
-      navigate("/boards");
+
+      const redirect = searchParams.get("redirect");
+
+      // Only allow internal TaskFlow paths.
+      const destination =
+        redirect?.startsWith("/") && !redirect.startsWith("//")
+          ? redirect
+          : "/boards";
+
+      navigate(destination, { replace: true });
     } catch (err: any) {
       setError(
         err.response?.data?.message || "Unable to log in. Please try again."

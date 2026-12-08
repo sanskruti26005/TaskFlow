@@ -1,6 +1,9 @@
 
 import { Router, Response } from "express";
 import mongoose from "mongoose";
+import { randomBytes } from "crypto";
+import type { Server } from "socket.io";
+
 import Board from "../models/Board.js";
 import Column from "../models/Column.js";
 import Task from "../models/Task.js";
@@ -47,12 +50,14 @@ router.post("/", protect, async (req: AuthRequest, res: Response) => {
 
     await session.withTransaction(async () => {
       const [board] = await Board.create(
-        [{
-          name: name.trim(),
-          description: description?.trim() || "",
-          owner: userId,
-          members: [userId]
-        }],
+        [
+          {
+            name: name.trim(),
+            description: description?.trim() || "",
+            owner: userId,
+            members: [userId]
+          }
+        ],
         { session }
       );
 
@@ -106,6 +111,103 @@ router.get("/", protect, async (req: AuthRequest, res: Response) => {
     });
   }
 });
+
+// Generate a board invitation link (owner only)
+router.post(
+  "/:boardId/invite",
+  protect,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const boardId = String(req.params.boardId);
+
+      if (!mongoose.isValidObjectId(boardId)) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid board ID."
+        });
+        return;
+      }
+
+      const board = await Board.findOne({
+        _id: boardId,
+        owner: req.userId
+      });
+
+      if (!board) {
+        res.status(404).json({
+          success: false,
+          message: "Board not found or you are not the owner."
+        });
+        return;
+      }
+
+      if (!board.inviteCode) {
+        board.inviteCode = randomBytes(24).toString("hex");
+        await board.save();
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Invitation link generated successfully.",
+        inviteCode: board.inviteCode
+      });
+    } catch (error) {
+      console.error("Generate invite error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Unable to generate invitation link."
+      });
+    }
+  }
+);
+
+// Join a board using an invitation code
+router.post(
+  "/join/:inviteCode",
+  protect,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const inviteCode = String(req.params.inviteCode);
+
+      const board = await Board.findOne({ inviteCode });
+
+      if (!board) {
+        res.status(404).json({
+          success: false,
+          message: "Invalid or expired invitation link."
+        });
+        return;
+      }
+
+      const userId = new mongoose.Types.ObjectId(req.userId);
+
+      const alreadyMember = board.members.some(
+        (memberId) => memberId.toString() === userId.toString()
+      );
+
+      if (!alreadyMember) {
+        board.members.push(userId);
+        await board.save();
+      }
+
+      res.status(200).json({
+        success: true,
+        message: alreadyMember
+          ? "You are already a member of this board."
+          : "You joined the board successfully.",
+        board
+      });
+    } catch (error) {
+      console.error("Join board error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Unable to join board."
+      });
+    }
+  }
+);
 
 // Get columns belonging to a board
 router.get(
@@ -179,7 +281,8 @@ router.post(
       ) {
         res.status(400).json({
           success: false,
-          message: "Column title is required and must be 50 characters or fewer."
+          message:
+            "Column title is required and must be 50 characters or fewer."
         });
         return;
       }
@@ -205,6 +308,12 @@ router.post(
         board: boardId,
         title: title.trim(),
         order: lastColumn ? lastColumn.order + 1 : 0
+      });
+
+      const io = req.app.get("io") as Server | undefined;
+
+      io?.to(`board:${boardId}`).emit("column:created", {
+        column
       });
 
       res.status(201).json({
@@ -250,7 +359,8 @@ router.patch(
       ) {
         res.status(400).json({
           success: false,
-          message: "Column title is required and must be 50 characters or fewer."
+          message:
+            "Column title is required and must be 50 characters or fewer."
         });
         return;
       }
@@ -283,6 +393,12 @@ router.patch(
 
       column.title = title.trim();
       await column.save();
+
+      const io = req.app.get("io") as Server | undefined;
+
+      io?.to(`board:${boardId}`).emit("column:updated", {
+        column
+      });
 
       res.status(200).json({
         success: true,
@@ -353,7 +469,8 @@ router.delete(
       if (taskCount > 0) {
         res.status(400).json({
           success: false,
-          message: "This column contains tasks. Move or delete its tasks before deleting the column."
+          message:
+            "This column contains tasks. Move or delete its tasks before deleting the column."
         });
         return;
       }
@@ -361,6 +478,12 @@ router.delete(
       await Column.deleteOne({
         _id: columnId,
         board: boardId
+      });
+
+      const io = req.app.get("io") as Server | undefined;
+
+      io?.to(`board:${boardId}`).emit("column:deleted", {
+        columnId
       });
 
       res.status(200).json({
@@ -435,7 +558,8 @@ router.post(
       ) {
         res.status(400).json({
           success: false,
-          message: "Task title is required and must be 150 characters or fewer."
+          message:
+            "Task title is required and must be 150 characters or fewer."
         });
         return;
       }
@@ -491,6 +615,12 @@ router.post(
         order: lastTask ? lastTask.order + 1 : 0,
         createdBy: new mongoose.Types.ObjectId(req.userId),
         ...(parsedDueDate ? { dueDate: parsedDueDate } : {})
+      });
+
+      const io = req.app.get("io") as Server | undefined;
+
+      io?.to(`board:${boardId}`).emit("task:created", {
+        task
       });
 
       res.status(201).json({
@@ -567,7 +697,15 @@ router.patch(
     try {
       const boardId = String(req.params.boardId);
       const taskId = String(req.params.taskId);
-     const { title, description, labels, dueDate, columnId, order } = req.body;
+
+      const {
+        title,
+        description,
+        labels,
+        dueDate,
+        columnId,
+        order
+      } = req.body;
 
       if (
         !mongoose.isValidObjectId(boardId) ||
@@ -605,7 +743,8 @@ router.patch(
         });
         return;
       }
-            if (columnId !== undefined) {
+
+      if (columnId !== undefined) {
         if (!mongoose.isValidObjectId(columnId)) {
           res.status(400).json({
             success: false,
@@ -645,6 +784,7 @@ router.patch(
 
         task.order = order;
       }
+
       if (title !== undefined) {
         if (
           typeof title !== "string" ||
@@ -653,7 +793,8 @@ router.patch(
         ) {
           res.status(400).json({
             success: false,
-            message: "Task title is required and must be 150 characters or fewer."
+            message:
+              "Task title is required and must be 150 characters or fewer."
           });
           return;
         }
@@ -710,6 +851,12 @@ router.patch(
       }
 
       await task.save();
+
+      const io = req.app.get("io") as Server | undefined;
+
+      io?.to(`board:${boardId}`).emit("task:moved", {
+        task
+      });
 
       res.status(200).json({
         success: true,
@@ -771,6 +918,12 @@ router.delete(
         });
         return;
       }
+
+      const io = req.app.get("io") as Server | undefined;
+
+      io?.to(`board:${boardId}`).emit("task:deleted", {
+        taskId
+      });
 
       res.status(200).json({
         success: true,

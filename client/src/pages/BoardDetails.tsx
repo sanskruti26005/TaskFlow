@@ -2,6 +2,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import api from "../lib/api";
+import socket from "../lib/socket";
 
 import {
   DndContext,
@@ -41,6 +42,11 @@ interface Task {
   description: string;
   labels: string[];
   order: number;
+}
+
+interface OnlineUser {
+  userId: string;
+  userName: string;
 }
 
 interface SortableTaskProps {
@@ -109,10 +115,16 @@ function BoardDetails() {
   const [board, setBoard] = useState<Board | null>(null);
   const [columns, setColumns] = useState<Column[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [taskError, setTaskError] = useState("");
+
+  const [inviteLink, setInviteLink] = useState("");
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [inviteError, setInviteError] = useState("");
+  const [inviteCopied, setInviteCopied] = useState(false);
 
   const [activeColumnId, setActiveColumnId] = useState("");
   const [taskTitle, setTaskTitle] = useState("");
@@ -190,6 +202,177 @@ function BoardDetails() {
     fetchBoardDetails();
   }, [boardId, navigate]);
 
+  // Real-time Socket.IO events
+  useEffect(() => {
+    if (!boardId) return;
+
+    const handleConnect = () => {
+      socket.emit("board:join", boardId);
+    };
+
+    const handleTaskMoved = (payload: any) => {
+      const updatedTask: Task = payload.task ?? payload;
+
+      setTasks((currentTasks) =>
+        currentTasks.map((task) =>
+          task._id === updatedTask._id
+            ? { ...task, ...updatedTask }
+            : task
+        )
+      );
+    };
+
+    const handleTaskCreated = (payload: any) => {
+      const newTask: Task = payload.task ?? payload;
+
+      setTasks((currentTasks) =>
+        currentTasks.some((task) => task._id === newTask._id)
+          ? currentTasks
+          : [...currentTasks, newTask]
+      );
+    };
+
+    const handleTaskDeleted = (payload: any) => {
+      const taskId =
+        typeof payload === "string" ? payload : payload.taskId;
+
+      setTasks((currentTasks) =>
+        currentTasks.filter((task) => task._id !== taskId)
+      );
+    };
+
+    const handleColumnCreated = (payload: any) => {
+      const newColumn: Column = payload.column ?? payload;
+
+      setColumns((currentColumns) =>
+        currentColumns.some(
+          (column) => column._id === newColumn._id
+        )
+          ? currentColumns
+          : [...currentColumns, newColumn].sort(
+              (a, b) => a.order - b.order
+            )
+      );
+    };
+
+    const handleColumnUpdated = (payload: any) => {
+      const updatedColumn: Column = payload.column ?? payload;
+
+      setColumns((currentColumns) =>
+        currentColumns.map((column) =>
+          column._id === updatedColumn._id
+            ? updatedColumn
+            : column
+        )
+      );
+    };
+
+    const handleColumnDeleted = (payload: any) => {
+      const columnId =
+        typeof payload === "string" ? payload : payload.columnId;
+
+      setColumns((currentColumns) =>
+        currentColumns.filter(
+          (column) => column._id !== columnId
+        )
+      );
+    };
+
+    const handlePresenceUpdate = (payload: {
+      boardId: string;
+      users: OnlineUser[];
+    }) => {
+      if (payload.boardId === boardId) {
+        setOnlineUsers(payload.users || []);
+      }
+    };
+
+    socket.on("connect", handleConnect);
+
+    socket.on("task:moved", handleTaskMoved);
+    socket.on("task:created", handleTaskCreated);
+    socket.on("task:deleted", handleTaskDeleted);
+
+    socket.on("column:created", handleColumnCreated);
+    socket.on("column:updated", handleColumnUpdated);
+    socket.on("column:deleted", handleColumnDeleted);
+
+    socket.on("presence:update", handlePresenceUpdate);
+
+    socket.connect();
+
+    return () => {
+      socket.emit("board:leave", boardId);
+
+      socket.off("connect", handleConnect);
+
+      socket.off("task:moved", handleTaskMoved);
+      socket.off("task:created", handleTaskCreated);
+      socket.off("task:deleted", handleTaskDeleted);
+
+      socket.off("column:created", handleColumnCreated);
+      socket.off("column:updated", handleColumnUpdated);
+      socket.off("column:deleted", handleColumnDeleted);
+
+      socket.off("presence:update", handlePresenceUpdate);
+
+      socket.disconnect();
+      setOnlineUsers([]);
+    };
+  }, [boardId]);
+
+  // Generate a board invitation link.
+  const handleGenerateInvite = async () => {
+    if (!boardId) return;
+
+    try {
+      setGeneratingInvite(true);
+      setInviteError("");
+      setInviteCopied(false);
+
+      const response = await api.post(
+        `/boards/${boardId}/invite`
+      );
+
+      const inviteCode = response.data.inviteCode;
+
+      if (!inviteCode) {
+        throw new Error("The server did not return an invitation code.");
+      }
+
+      const link = `${window.location.origin}/join/${inviteCode}`;
+
+      setInviteLink(link);
+    } catch (err: any) {
+      if (err.response?.status === 401) {
+        navigate("/login");
+        return;
+      }
+
+      setInviteError(
+        err.response?.data?.message ||
+        err.message ||
+        "Unable to generate invitation link."
+      );
+    } finally {
+      setGeneratingInvite(false);
+    }
+  };
+
+  // Copy the invitation link.
+  const handleCopyInvite = async () => {
+    if (!inviteLink) return;
+
+    try {
+      await navigator.clipboard.writeText(inviteLink);
+      setInviteCopied(true);
+    } catch {
+      setInviteError(
+        "Unable to copy automatically. Please select and copy the link."
+      );
+    }
+  };
+
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
 
@@ -205,8 +388,6 @@ function BoardDetails() {
       (task) => task._id === String(over.id)
     );
 
-    // If dropped over a task, use that task's column.
-    // If dropped over an empty column, use the column ID.
     const destinationColumnId = overTask
       ? overTask.column
       : String(over.id);
@@ -236,7 +417,6 @@ function BoardDetails() {
 
     const originalTasks = [...tasks];
 
-    // Update the screen immediately.
     const updatedTasks = tasks.map((task) => {
       if (task._id === activeTask._id) {
         return {
@@ -306,7 +486,11 @@ function BoardDetails() {
 
       const newTask: Task = response.data.task;
 
-      setTasks((previousTasks) => [...previousTasks, newTask]);
+      setTasks((previousTasks) =>
+        previousTasks.some((task) => task._id === newTask._id)
+          ? previousTasks
+          : [...previousTasks, newTask]
+      );
 
       setTaskTitle("");
       setTaskDescription("");
@@ -436,9 +620,13 @@ function BoardDetails() {
       );
 
       setColumns((previousColumns) =>
-        [...previousColumns, response.data.column].sort(
-          (a, b) => a.order - b.order
+        previousColumns.some(
+          (column) => column._id === response.data.column._id
         )
+          ? previousColumns
+          : [...previousColumns, response.data.column].sort(
+              (a, b) => a.order - b.order
+            )
       );
 
       setNewColumnTitle("");
@@ -615,7 +803,81 @@ function BoardDetails() {
               {board.description || "Manage your project tasks here."}
             </p>
           </div>
+
+          <button
+            style={styles.inviteButton}
+            onClick={handleGenerateInvite}
+            disabled={generatingInvite}
+          >
+            {generatingInvite
+              ? "Generating..."
+              : "＋ Invite Members"}
+          </button>
         </div>
+
+        {inviteLink && (
+          <section style={styles.inviteSection}>
+            <strong style={styles.inviteTitle}>
+              Board invitation link
+            </strong>
+
+            <p style={styles.inviteDescription}>
+              Share this link with people you want to invite to this board.
+            </p>
+
+            <div style={styles.inviteLinkRow}>
+              <input
+                style={styles.inviteInput}
+                value={inviteLink}
+                readOnly
+                onFocus={(event) => event.target.select()}
+              />
+
+              <button
+                style={styles.copyButton}
+                onClick={handleCopyInvite}
+              >
+                {inviteCopied ? "Copied!" : "Copy link"}
+              </button>
+            </div>
+          </section>
+        )}
+
+        {inviteError && (
+          <p style={styles.errorMessage}>{inviteError}</p>
+        )}
+
+        <section style={styles.presenceSection}>
+          <div style={styles.presenceHeading}>
+            <span style={styles.onlineDot} />
+            <strong>Online now</strong>
+            <span style={styles.onlineCount}>
+              {onlineUsers.length}
+            </span>
+          </div>
+
+          {onlineUsers.length > 0 ? (
+            <div style={styles.onlineUsers}>
+              {onlineUsers.map((user) => (
+                <div key={user.userId} style={styles.onlineUser}>
+                  <span style={styles.userAvatar}>
+                    {user.userName
+                      .trim()
+                      .charAt(0)
+                      .toUpperCase()}
+                  </span>
+                  <span style={styles.onlineUserName}>
+                    {user.userName}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p style={styles.noOnlineUsers}>
+              Waiting for board members...
+            </p>
+          )}
+        </section>
 
         {taskError && (
           <p style={styles.errorMessage}>{taskError}</p>
@@ -985,7 +1247,12 @@ const styles: Record<string, React.CSSProperties> = {
     cursor: "pointer"
   },
   boardHeader: {
-    margin: "25px 0 35px"
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: "16px",
+    margin: "25px 0 20px"
   },
   heading: {
     margin: 0,
@@ -995,6 +1262,123 @@ const styles: Record<string, React.CSSProperties> = {
   description: {
     marginTop: "9px",
     color: "#64748b"
+  },
+  inviteButton: {
+    padding: "11px 17px",
+    border: "none",
+    borderRadius: "8px",
+    background: "#4f46e5",
+    color: "#ffffff",
+    fontWeight: 700,
+    cursor: "pointer"
+  },
+  inviteSection: {
+    padding: "16px",
+    marginBottom: "18px",
+    background: "#eef2ff",
+    border: "1px solid #c7d2fe",
+    borderRadius: "10px"
+  },
+  inviteTitle: {
+    display: "block",
+    color: "#3730a3",
+    fontSize: "14px"
+  },
+  inviteDescription: {
+    margin: "7px 0 12px",
+    color: "#475569",
+    fontSize: "13px"
+  },
+  inviteLinkRow: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "8px"
+  },
+  inviteInput: {
+    flex: "1 1 250px",
+    minWidth: 0,
+    boxSizing: "border-box",
+    padding: "10px",
+    border: "1px solid #c7d2fe",
+    borderRadius: "7px",
+    background: "#ffffff",
+    color: "#334155",
+    fontSize: "13px"
+  },
+  copyButton: {
+    padding: "10px 16px",
+    border: "none",
+    borderRadius: "7px",
+    background: "#3730a3",
+    color: "#ffffff",
+    fontWeight: 600,
+    cursor: "pointer"
+  },
+  presenceSection: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "14px",
+    padding: "14px 16px",
+    marginBottom: "25px",
+    background: "#ffffff",
+    border: "1px solid #e2e8f0",
+    borderRadius: "10px"
+  },
+  presenceHeading: {
+    display: "flex",
+    alignItems: "center",
+    gap: "8px",
+    fontSize: "13px",
+    color: "#334155"
+  },
+  onlineDot: {
+    width: "9px",
+    height: "9px",
+    borderRadius: "50%",
+    background: "#22c55e",
+    display: "inline-block"
+  },
+  onlineCount: {
+    padding: "3px 8px",
+    borderRadius: "20px",
+    background: "#dcfce7",
+    color: "#166534",
+    fontSize: "12px",
+    fontWeight: 700
+  },
+  onlineUsers: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "12px"
+  },
+  onlineUser: {
+    display: "flex",
+    alignItems: "center",
+    gap: "6px"
+  },
+  userAvatar: {
+    width: "27px",
+    height: "27px",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: "50%",
+    background: "#e0e7ff",
+    color: "#4338ca",
+    fontSize: "12px",
+    fontWeight: 700
+  },
+  onlineUserName: {
+    color: "#475569",
+    fontSize: "12px",
+    fontWeight: 600
+  },
+  noOnlineUsers: {
+    margin: 0,
+    color: "#94a3b8",
+    fontSize: "12px"
   },
   columnsContainer: {
     display: "grid",

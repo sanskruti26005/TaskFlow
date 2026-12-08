@@ -4,6 +4,7 @@ import Login from "./pages/Login";
 import Register from "./pages/Register";
 import Boards from "./pages/Boards";
 import BoardDetails from "./pages/BoardDetails";
+import JoinBoard from "./pages/JoinBoard";
 import "./App.css";
 
 function App() {
@@ -15,6 +16,7 @@ function App() {
         <Route path="/register" element={<Register />} />
         <Route path="/boards" element={<Boards />} />
         <Route path="/boards/:boardId" element={<BoardDetails />} />
+        <Route path="/join/:inviteCode" element={<JoinBoard />} />
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     </BrowserRouter>
